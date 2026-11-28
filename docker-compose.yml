@@ -1,0 +1,15 @@
+services:
+  copy-api:
+    build: .
+    image: museum-copy-api:local
+    container_name: museum-copy-api
+    ports:
+      - "8000:8000"
+    environment:
+      COPY_DB_PATH: /data/copy.db
+    volumes:
+      - copy-data:/data
+    restart: unless-stopped
+
+volumes:
+  copy-data:
