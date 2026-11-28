@@ -123,6 +123,19 @@ MODEL_2019 = {
     },
 }
 
+# A mid-size machine without floor data, used for the takeover demo once v2
+# (which no longer needs {floor}) is active.
+MODEL_MINI = {
+    "key": "kiosk-mini",
+    "name": "小型自助机（无楼层数据）",
+    "required_languages": ["zh", "en"],
+    "page_params": {
+        "welcome": ["visitor_name"],
+        "tickets": ["visit_date", "ticket_type", "group_size"],
+        "visit": ["exhibit_name"],
+    },
+}
+
 
 def main() -> int:
     print(f"demo against {BASE}")
@@ -159,6 +172,44 @@ def main() -> int:
 
     show("16. 退回 v1：v1 的 zh/en 需要 floor，会弄停老机型，应被拒绝", *call("POST", f"/api/releases/{v1}/rollback"), limit=1200)
     show("   当前生效版本仍是 v2，老机型仍可取文案", *call("GET", "/api/kiosk/kiosk-2019/copy?language=en"), limit=400)
+
+    # ---- 续办：访客换机 ----
+    show("17. 申报小型自助机 kiosk-mini（visit 页无 floor）", *call("PUT", "/api/models/kiosk-mini", MODEL_MINI), limit=300)
+
+    status, body = call(
+        "POST",
+        "/api/sessions",
+        {"terminal_id": "K-2024-03", "model": "kiosk-2024", "language": "fr"},
+    )
+    show("18. 访客在 K-2024-03 开办（fr 整套回退到 en，同时发续办码）", status, body, limit=900)
+    code = body["code"]
+
+    show("19. 读完第 1 页 welcome 并确认", *call("POST", f"/api/sessions/{code}/confirm", {"terminal_id": "K-2024-03", "page": "welcome"}), limit=500)
+    show("   同一页重发：duplicate=true，只记一次", *call("POST", f"/api/sessions/{code}/confirm", {"terminal_id": "K-2024-03", "page": "welcome"}), limit=500)
+    show("   乱序确认 visit 被拒，并指出下一页", *call("POST", f"/api/sessions/{code}/confirm", {"terminal_id": "K-2024-03", "page": "visit"}), limit=500)
+
+    show("20. 用未启用的接手机型接手：被拒，原机与续办码不受影响",
+         *call("POST", f"/api/sessions/{code}/resume", {"terminal_id": "K-MINI-01", "model": "kiosk-mini"}), limit=700)
+
+    show("21. 启用小型机 kiosk-mini（v2 的 visit 页不再要 floor，可启用）", *call("POST", "/api/models/kiosk-mini/enable"), limit=600)
+
+    status, body = call(
+        "POST",
+        f"/api/sessions/{code}/resume",
+        {"terminal_id": "K-MINI-01", "model": "kiosk-mini"},
+    )
+    show("22. 同一访客到 K-MINI-01 扫码接手（仍用 v2 与 en）", status, body, limit=700)
+    if status != 200:
+        print("\n接手失败，演示到此为止；请确认 v2 已发布且 kiosk-mini 覆盖 visit 页。")
+        return 1
+
+    show("23. 原机 K-2024-03 的迟到确认被退回", *call("POST", f"/api/sessions/{code}/confirm", {"terminal_id": "K-2024-03", "page": "tickets"}), limit=500)
+    show("24. 接手终端 K-MINI-01 继续确认余下页面", *call("POST", f"/api/sessions/{code}/confirm", {"terminal_id": "K-MINI-01", "page": "tickets"}), limit=500)
+    show("   确认最后一页 visit，会话完成", *call("POST", f"/api/sessions/{code}/confirm", {"terminal_id": "K-MINI-01", "page": "visit"}), limit=600)
+    show("25. 同一续办码再换第三台机器：被拒（只准换机一次）",
+         *call("POST", f"/api/sessions/{code}/resume", {"terminal_id": "K-MINI-02", "model": "kiosk-mini"}), limit=500)
+    show("   接手终端重扫取回剩余页（已确认的页不再出现）",
+         *call("POST", f"/api/sessions/{code}/resume", {"terminal_id": "K-MINI-01", "model": "kiosk-mini"}), limit=600)
     return 0
 
 

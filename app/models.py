@@ -6,6 +6,7 @@ import re
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .resume import InvalidResumeCode, normalize_resume_code
 from .templates import (
     TemplateError,
     extract_placeholders,
@@ -17,6 +18,7 @@ from .templates import (
 MODEL_KEY_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 MAX_TEXT_LENGTH = 4000
 MAX_PAGES = 100
+MAX_TERMINAL_ID_LENGTH = 64
 
 
 def _normalize_language_list(values: list[str]) -> list[str]:
@@ -26,6 +28,30 @@ def _normalize_language_list(values: list[str]) -> list[str]:
         if lang not in result:
             result.append(lang)
     return result
+
+
+def _normalize_terminal_id(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("terminal_id must be a string")
+    terminal_id = value.strip()
+    if not terminal_id:
+        raise ValueError("terminal_id must not be blank")
+    if len(terminal_id) > MAX_TERMINAL_ID_LENGTH:
+        raise ValueError(
+            f"terminal_id must be at most {MAX_TERMINAL_ID_LENGTH} characters"
+        )
+    return terminal_id
+
+
+def _normalize_model_key(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("model must be a string")
+    key = value.strip().lower()
+    if not MODEL_KEY_RE.fullmatch(key):
+        raise ValueError(
+            f"model {value!r} must match {MODEL_KEY_RE.pattern}"
+        )
+    return key
 
 
 class ModelDeclaration(BaseModel):
@@ -101,6 +127,143 @@ class ModelDeclaration(BaseModel):
                     unique.append(param)
             result[page] = unique
         return result
+
+
+class StartSessionRequest(BaseModel):
+    """A kiosk starts the workflow for a visitor.
+
+    ``terminal_id`` identifies the machine and ``model`` its declared model
+    key, so a resume from another terminal can be checked against *that*
+    terminal's declared capabilities.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "terminal_id": "K-2024-03",
+                "model": "kiosk-2024",
+                "language": "fr",
+            }
+        },
+    )
+
+    terminal_id: str = Field(
+        min_length=1,
+        max_length=MAX_TERMINAL_ID_LENGTH,
+        description="终端编号（馆内唯一，用于记录在哪台机器上办了哪页）",
+    )
+    model: str = Field(
+        min_length=1,
+        max_length=64,
+        description="终端申报的机型 key",
+    )
+    language: str = Field(
+        min_length=1,
+        max_length=32,
+        description="访客目标语种，例如 zh、en、fr",
+    )
+
+    @field_validator("terminal_id")
+    @classmethod
+    def _validate_terminal_id(cls, value: str) -> str:
+        return _normalize_terminal_id(value)
+
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        return _normalize_model_key(value)
+
+    @field_validator("language")
+    @classmethod
+    def _validate_language(cls, value: str) -> str:
+        return normalize_language(value, field="language")
+
+
+class ConfirmPageRequest(BaseModel):
+    """A terminal reports one page as read and confirmed.
+
+    Confirmations must follow the release's page order; repeating the page
+    that was already confirmed is idempotent.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "terminal_id": "K-2024-03",
+                "page": "welcome",
+            }
+        },
+    )
+
+    terminal_id: str = Field(
+        min_length=1,
+        max_length=MAX_TERMINAL_ID_LENGTH,
+        description="上报确认的终端编号（须为会话当前终端）",
+    )
+    page: str = Field(min_length=1, max_length=64, description="确认的页标识")
+
+    @field_validator("terminal_id")
+    @classmethod
+    def _validate_terminal_id(cls, value: str) -> str:
+        return _normalize_terminal_id(value)
+
+    @field_validator("page")
+    @classmethod
+    def _validate_page(cls, value: str) -> str:
+        return validate_page_key(value)
+
+
+class ResumeSessionRequest(BaseModel):
+    """A new terminal takes over a visitor's session with the resume code."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "terminal_id": "K-2019-07",
+                "model": "kiosk-2019",
+                "code": "ABCD-EFGH",
+            }
+        },
+    )
+
+    terminal_id: str = Field(
+        min_length=1,
+        max_length=MAX_TERMINAL_ID_LENGTH,
+        description="接手的终端编号",
+    )
+    model: str = Field(
+        min_length=1,
+        max_length=64,
+        description="接手机型 key；须已启用且能填齐未确认页占位符",
+    )
+    code: str | None = Field(
+        default=None,
+        max_length=32,
+        description="续办码（可选；若填写须与路径中的码一致）",
+    )
+
+    @field_validator("terminal_id")
+    @classmethod
+    def _validate_terminal_id(cls, value: str) -> str:
+        return _normalize_terminal_id(value)
+
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        return _normalize_model_key(value)
+
+    @field_validator("code")
+    @classmethod
+    def _validate_code(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_resume_code(value)
+        except InvalidResumeCode as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class CopySubmission(BaseModel):

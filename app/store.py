@@ -17,6 +17,7 @@ from .resolver import (
     resolve_language,
     unresolved_languages,
 )
+from .resume import generate_resume_code, unconfirmed_parameter_gaps
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS models (
@@ -44,6 +45,37 @@ CREATE TABLE IF NOT EXISTS releases (
 
 CREATE UNIQUE INDEX IF NOT EXISTS releases_one_active
     ON releases(active) WHERE active = 1;
+
+CREATE TABLE IF NOT EXISTS sessions (
+    code               TEXT PRIMARY KEY,
+    release_id         INTEGER NOT NULL,
+    requested_language TEXT NOT NULL,
+    language           TEXT NOT NULL,
+    fallback_used      INTEGER NOT NULL CHECK (fallback_used IN (0, 1)),
+    origin_terminal    TEXT NOT NULL,
+    origin_model       TEXT NOT NULL,
+    current_terminal   TEXT NOT NULL,
+    current_model      TEXT NOT NULL,
+    resumed            INTEGER NOT NULL DEFAULT 0 CHECK (resumed IN (0, 1)),
+    created_at         TEXT NOT NULL,
+    resumed_at         TEXT,
+    updated_at         TEXT NOT NULL,
+    FOREIGN KEY (release_id) REFERENCES releases(id)
+);
+
+CREATE TABLE IF NOT EXISTS session_confirmations (
+    code         TEXT NOT NULL,
+    page         TEXT NOT NULL,
+    terminal_id  TEXT NOT NULL,
+    model        TEXT NOT NULL,
+    page_index   INTEGER NOT NULL,
+    confirmed_at TEXT NOT NULL,
+    PRIMARY KEY (code, page),
+    FOREIGN KEY (code) REFERENCES sessions(code) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS session_confirmations_order
+    ON session_confirmations(code, page_index);
 """
 
 
@@ -54,16 +86,23 @@ class NotFound(LookupError):
 class Conflict(RuntimeError):
     """A state change would break the serving guarantee."""
 
-    def __init__(self, message: str, details: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        message: str,
+        details: dict[str, Any] | None = None,
+        *,
+        code: str = "conflict",
+    ):
         super().__init__(message)
         self.details = details or {}
+        self.code = code
 
 
 class Unserviceable(Conflict):
     """Copy cannot serve one or more languages of a model."""
 
     def __init__(self, message: str, details: dict[str, Any]):
-        super().__init__(message, details)
+        super().__init__(message, details, code="unserviceable")
 
 
 def _now() -> str:
@@ -129,6 +168,30 @@ class ReleaseRecord:
         if include_copy:
             data["copy"] = self.copy
         return data
+
+
+@dataclass(frozen=True)
+class SessionRecord:
+    """A visitor's in-progress workflow, keyed by the resume code.
+
+    The release and the resolved language are fixed when the session starts:
+    a takeover on another machine keeps serving the same copy in the same
+    language, even if the active release changes in the meantime.
+    """
+
+    code: str
+    release_id: int
+    requested_language: str
+    language: str
+    fallback_used: bool
+    origin_terminal: str
+    origin_model: str
+    current_terminal: str
+    current_model: str
+    resumed: bool
+    created_at: str
+    resumed_at: str | None
+    updated_at: str
 
 
 class Store:
@@ -670,55 +733,68 @@ class Store:
             return self._get_model(conn, key)
 
     # ---------------------------------------------------------------- terminal
+    def _terminal_context(
+        self, conn: sqlite3.Connection, key: str, target_language: str
+    ) -> tuple[ModelRecord, ReleaseRecord, Resolution]:
+        """Apply the original serving rules for a model taking copy."""
+        model = self._get_model(conn, key)
+        if not model.enabled:
+            raise Conflict(
+                f"机型 {key} 未启用，无法提供文案",
+                {"model": key},
+            )
+        release = self._active_release(conn)
+        if release is None:
+            raise Conflict(
+                "当前没有生效的发布版，无法提供文案",
+                {"model": key},
+            )
+        if target_language not in model.required_languages:
+            raise Conflict(
+                f"机型 {key} 申报支持的语种为 "
+                + "、".join(model.required_languages)
+                + f"，不支持 {target_language}",
+                {
+                    "model": key,
+                    "supported_languages": list(model.required_languages),
+                },
+            )
+        resolution = resolve_language(
+            pages=release.pages,
+            copy=release.copy,
+            fallback_order=release.fallback_order,
+            page_params=model.page_params,
+            target_language=target_language,
+        )
+        if resolution.resolved_language is None:
+            raise Unserviceable(
+                f"机型 {key} 的 {target_language} 当前无可用文案",
+                {
+                    "model": key,
+                    "release": release.id,
+                    "languages": [self._failure_payload(resolution)],
+                },
+            )
+        return model, release, resolution
+
+    def _all_pages(
+        self, release: ReleaseRecord, language: str
+    ) -> list[dict[str, Any]]:
+        return [
+            {
+                "page": page,
+                "index": index,
+                "text": release.copy[page][language],
+            }
+            for index, page in enumerate(release.pages, start=1)
+        ]
+
     def kiosk_copy(self, key: str, target_language: str) -> dict[str, Any]:
         with self._snapshot() as conn:
-            model = self._get_model(conn, key)
-            if not model.enabled:
-                raise Conflict(
-                    f"机型 {key} 未启用，无法提供文案",
-                    {"model": key},
-                )
-            release = self._active_release(conn)
-            if release is None:
-                raise Conflict(
-                    "当前没有生效的发布版，无法提供文案",
-                    {"model": key},
-                )
-            if target_language not in model.required_languages:
-                raise Conflict(
-                    f"机型 {key} 申报支持的语种为 "
-                    + "、".join(model.required_languages)
-                    + f"，不支持 {target_language}",
-                    {
-                        "model": key,
-                        "supported_languages": list(model.required_languages),
-                    },
-                )
-            resolution = resolve_language(
-                pages=release.pages,
-                copy=release.copy,
-                fallback_order=release.fallback_order,
-                page_params=model.page_params,
-                target_language=target_language,
+            model, release, resolution = self._terminal_context(
+                conn, key, target_language
             )
-            if resolution.resolved_language is None:
-                raise Unserviceable(
-                    f"机型 {key} 的 {target_language} 当前无可用文案",
-                    {
-                        "model": key,
-                        "release": release.id,
-                        "languages": [self._failure_payload(resolution)],
-                    },
-                )
             language = resolution.resolved_language
-            pages = [
-                {
-                    "page": page,
-                    "index": index,
-                    "text": release.copy[page][language],
-                }
-                for index, page in enumerate(release.pages, start=1)
-            ]
             return {
                 "model": model.key,
                 "model_name": model.name,
@@ -726,5 +802,354 @@ class Store:
                 "requested_language": target_language,
                 "language": language,
                 "fallback_used": resolution.fallback_used,
-                "pages": pages,
+                "pages": self._all_pages(release, language),
             }
+
+    # ---------------------------------------------------------------- sessions
+    def _get_session(
+        self, conn: sqlite3.Connection, code: str
+    ) -> SessionRecord:
+        row = conn.execute(
+            "SELECT * FROM sessions WHERE code = ?", (code,)
+        ).fetchone()
+        if row is None:
+            raise NotFound(f"续办码 {code!r} 不存在或已失效")
+        return self._session_from_row(row)
+
+    def _confirmed_pages(
+        self, conn: sqlite3.Connection, code: str
+    ) -> list[sqlite3.Row]:
+        return conn.execute(
+            """SELECT * FROM session_confirmations
+               WHERE code = ? ORDER BY page_index""",
+            (code,),
+        ).fetchall()
+
+    def _session_from_row(self, row: sqlite3.Row) -> SessionRecord:
+        return SessionRecord(
+            code=row["code"],
+            release_id=row["release_id"],
+            requested_language=row["requested_language"],
+            language=row["language"],
+            fallback_used=bool(row["fallback_used"]),
+            origin_terminal=row["origin_terminal"],
+            origin_model=row["origin_model"],
+            current_terminal=row["current_terminal"],
+            current_model=row["current_model"],
+            resumed=bool(row["resumed"]),
+            created_at=row["created_at"],
+            resumed_at=row["resumed_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _session_payload(
+        self, conn: sqlite3.Connection, session: SessionRecord
+    ) -> dict[str, Any]:
+        """Public session view: the resume code, progress, and remaining copy."""
+        payload = self._session_state(conn, session)
+        payload["code"] = session.code
+        return payload
+
+    def _session_state(
+        self, conn: sqlite3.Connection, session: SessionRecord
+    ) -> dict[str, Any]:
+        """Session details without the code itself (safe inside error details)."""
+        release = self._get_release(conn, session.release_id)
+        confirmed = self._confirmed_pages(conn, session.code)
+        confirmed_ids = [row["page"] for row in confirmed]
+        confirmed_set = set(confirmed_ids)
+        pages = self._all_pages(release, session.language)
+        remaining = [page for page in pages if page["page"] not in confirmed_set]
+        return {
+            "release": session.release_id,
+            "requested_language": session.requested_language,
+            "language": session.language,
+            "fallback_used": session.fallback_used,
+            "origin_terminal": session.origin_terminal,
+            "origin_model": session.origin_model,
+            "terminal_id": session.current_terminal,
+            "model": session.current_model,
+            "resumed": session.resumed,
+            "resumed_at": session.resumed_at,
+            "created_at": session.created_at,
+            "confirmed_pages": confirmed_ids,
+            "next_page": remaining[0]["page"] if remaining else None,
+            "resume_from": remaining[0]["index"] if remaining else None,
+            "completed": not remaining,
+            "pages": pages,
+            "remaining_pages": remaining,
+        }
+
+    def _new_resume_code(self, conn: sqlite3.Connection) -> str:
+        while True:
+            code = generate_resume_code()
+            exists = conn.execute(
+                "SELECT 1 FROM sessions WHERE code = ?", (code,)
+            ).fetchone()
+            if exists is None:
+                return code
+
+    def start_session(
+        self, *, terminal_id: str, model_key: str, target_language: str
+    ) -> dict[str, Any]:
+        """Start a workflow: full copy by the original rules, plus a resume code.
+
+        The session pins the active release id and the resolved language, so a
+        later takeover keeps serving exactly that version and language.
+        """
+        with self._transaction() as conn:
+            model, release, resolution = self._terminal_context(
+                conn, model_key, target_language
+            )
+            code = self._new_resume_code(conn)
+            now = _now()
+            conn.execute(
+                """INSERT INTO sessions
+                   (code, release_id, requested_language, language,
+                    fallback_used, origin_terminal, origin_model,
+                    current_terminal, current_model, resumed, created_at,
+                    resumed_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?)""",
+                (
+                    code,
+                    release.id,
+                    target_language,
+                    resolution.resolved_language,
+                    int(resolution.fallback_used),
+                    terminal_id,
+                    model.key,
+                    terminal_id,
+                    model.key,
+                    now,
+                    now,
+                ),
+            )
+            session = self._get_session(conn, code)
+            payload = self._session_payload(conn, session)
+            payload.update(
+                {
+                    "model_name": model.name,
+                    "started": True,
+                }
+            )
+            return payload
+
+    def get_session(self, code: str) -> dict[str, Any]:
+        with self._snapshot() as conn:
+            session = self._get_session(conn, code)
+            return self._session_payload(conn, session)
+
+    def confirm_page(
+        self, *, code: str, terminal_id: str, page: str
+    ) -> dict[str, Any]:
+        """Record one page as confirmed, in release page order.
+
+        Re-sending a page that is already confirmed records nothing new.
+        Only the terminal that currently holds the session may confirm; once
+        a takeover succeeds, the original machine's late confirmations are
+        rejected.
+        """
+        with self._transaction() as conn:
+            session = self._get_session(conn, code)
+            release = self._get_release(conn, session.release_id)
+            if terminal_id != session.current_terminal:
+                raise Conflict(
+                    f"终端 {terminal_id} 不是续办码 {code} 的当前终端"
+                    f"（当前为 {session.current_terminal}），确认未记录",
+                    {
+                        "resume_code": code,
+                        "terminal_id": terminal_id,
+                        "current_terminal": session.current_terminal,
+                    },
+                    code="stale_terminal",
+                )
+            if page not in release.pages:
+                raise Conflict(
+                    f"页 {page!r} 不在发布版 {release.id} 的办事流程中",
+                    {"resume_code": code, "page": page, "pages": list(release.pages)},
+                    code="unknown_page",
+                )
+            confirmed = self._confirmed_pages(conn, code)
+            confirmed_ids = {row["page"] for row in confirmed}
+            if page in confirmed_ids:
+                payload = self._session_payload(conn, session)
+                payload.update(
+                    {"confirmed_page": page, "duplicate": True, "recorded": False}
+                )
+                return payload
+            expected = next(
+                (name for name in release.pages if name not in confirmed_ids),
+                None,
+            )
+            if page != expected:
+                raise Conflict(
+                    f"确认顺序不符：续办码 {code} 的下一页应为 {expected!r}，"
+                    f"收到 {page!r}",
+                    {
+                        "resume_code": code,
+                        "expected_page": expected,
+                        "page": page,
+                        "confirmed_pages": sorted(
+                            confirmed_ids,
+                            key=release.pages.index,
+                        ),
+                    },
+                    code="out_of_order",
+                )
+            index = release.pages.index(page) + 1
+            conn.execute(
+                """INSERT INTO session_confirmations
+                   (code, page, terminal_id, model, page_index, confirmed_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    code,
+                    page,
+                    terminal_id,
+                    session.current_model,
+                    index,
+                    _now(),
+                ),
+            )
+            payload = self._session_payload(conn, session)
+            payload.update(
+                {"confirmed_page": page, "duplicate": False, "recorded": True}
+            )
+            return payload
+
+    def resume_session(
+        self, *, code: str, terminal_id: str, model_key: str
+    ) -> dict[str, Any]:
+        """Move a session to another terminal, at most once.
+
+        The decision uses the progress confirmed *now* and the takeover
+        model's declaration.  Nothing changes unless every check passes, so a
+        failed attempt leaves the original machine working and the code valid.
+        A successful takeover makes this terminal the only one that may
+        confirm; the same terminal may scan the code again to fetch the
+        remaining pages.
+        """
+        with self._transaction() as conn:
+            session = self._get_session(conn, code)
+            release = self._get_release(conn, session.release_id)
+            model = self._get_model(conn, model_key)
+
+            if session.resumed:
+                if (
+                    terminal_id == session.current_terminal
+                    and model_key == session.current_model
+                ):
+                    payload = self._session_payload(conn, session)
+                    payload.update(
+                        {"taken_over": False, "already_taken_over": True}
+                    )
+                    return payload
+                raise Conflict(
+                    f"续办码 {code} 已在终端 {session.current_terminal} 接手，"
+                    "每个续办码只允许换机一次",
+                    {
+                        "resume_code": code,
+                        "current_terminal": session.current_terminal,
+                        "current_model": session.current_model,
+                        "terminal_id": terminal_id,
+                        "model": model_key,
+                    },
+                    code="already_resumed",
+                )
+
+            if (
+                terminal_id == session.current_terminal
+                and model_key == session.current_model
+            ):
+                # Scanning the code on the machine that already holds the
+                # session is not a machine switch, so it does not consume the
+                # one takeover; it just returns the remaining pages.
+                payload = self._session_payload(conn, session)
+                payload.update(
+                    {
+                        "taken_over": False,
+                        "already_taken_over": False,
+                        "same_terminal": True,
+                    }
+                )
+                return payload
+
+            if not model.enabled:
+                raise Conflict(
+                    f"接手机型 {model_key} 未启用，不能接手续办码 {code}",
+                    {
+                        "resume_code": code,
+                        "model": model_key,
+                        "reason": f"机型 {model_key} 未启用",
+                    },
+                    code="model_disabled",
+                )
+
+            if session.language not in model.required_languages:
+                raise Conflict(
+                    f"接手机型 {model_key} 申报支持的语种为 "
+                    + "、".join(model.required_languages)
+                    + f"，不能接手使用 {session.language} 的续办码 {code}",
+                    {
+                        "resume_code": code,
+                        "model": model_key,
+                        "language": session.language,
+                        "supported_languages": list(model.required_languages),
+                    },
+                    code="language_unsupported",
+                )
+
+            confirmed = self._confirmed_pages(conn, code)
+            gaps = unconfirmed_parameter_gaps(
+                pages=release.pages,
+                copy=release.copy,
+                language=session.language,
+                page_params=model.page_params,
+                confirmed_pages=[row["page"] for row in confirmed],
+            )
+            if gaps:
+                raise Conflict(
+                    f"接手机型 {model_key} 无法填齐续办码 {code} 未确认页的占位符",
+                    {
+                        "resume_code": code,
+                        "model": model_key,
+                        "release": release.id,
+                        "language": session.language,
+                        "pages": gaps,
+                        "missing_parameters": sorted(
+                            {
+                                name
+                                for gap in gaps
+                                for name in gap["missing_parameters"]
+                            }
+                        ),
+                    },
+                    code="missing_parameters",
+                )
+
+            now = _now()
+            # ``BEGIN IMMEDIATE`` (plus the process-wide lock) serialises this
+            # whole read-check-write, so two terminals scanning the same code
+            # at once cannot both pass the checks above.
+            cursor = conn.execute(
+                """UPDATE sessions
+                   SET current_terminal = ?, current_model = ?, resumed = 1,
+                       resumed_at = ?, updated_at = ?
+                   WHERE code = ? AND resumed = 0""",
+                (terminal_id, model.key, now, now, code),
+            )
+            if cursor.rowcount != 1:  # defensive; the write lock serialises us
+                raise Conflict(
+                    f"续办码 {code} 已被另一台终端接手",
+                    {"resume_code": code, "terminal_id": terminal_id},
+                    code="already_resumed",
+                )
+            session = self._get_session(conn, code)
+            payload = self._session_payload(conn, session)
+            payload.update(
+                {
+                    "taken_over": True,
+                    "already_taken_over": False,
+                    "model_name": model.name,
+                }
+            )
+            return payload
